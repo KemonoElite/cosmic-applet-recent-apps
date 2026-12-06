@@ -30,7 +30,7 @@ rustPlatform.buildRustPackage {
 
   # Hash of the vendored dependencies (derived from Cargo.lock only). When Cargo.lock
   # changes, set this to `lib.fakeHash`, build once, and paste the "got: sha256-..." value.
-  cargoHash = "sha256-i/uaFgV1Q2IB3ohCLSkxfJbjDpK4Oprlw+DKH7yFyNs=";
+  cargoHash = "sha256-zS3f/uHRY+EARZHxU6t04zkUriExYDnZw/SzLZiisHQ=";
 
   doCheck = false;
 
