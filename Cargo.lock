@@ -914,9 +914,9 @@ dependencies = [
  "libcosmic",
  "rust-embed",
  "serde",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-log",
  "tracing-subscriber",
  "zbus 6.2.1",
 ]

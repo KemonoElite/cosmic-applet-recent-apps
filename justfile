@@ -26,6 +26,14 @@ build *args:
 check *args:
     cargo check {{ args }}
 
+# Lints every target, failing on any warning
+lint:
+    cargo clippy --all-targets --locked -- -D warnings
+
+# Runs the unit tests
+test *args:
+    cargo test {{ args }}
+
 # Installs the binary, desktop entry and icon (set prefix=... / rootdir=... as needed).
 # The desktop entry gets an absolute Exec path: the panel starts applets with its own
 # PATH, which does not contain e.g. ~/.local/bin or ~/.nix-profile/bin.

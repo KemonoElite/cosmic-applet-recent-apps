@@ -12,8 +12,8 @@
 
 mod config;
 mod localize;
-pub(crate) mod wayland_handler;
-pub(crate) mod wayland_subscription;
+mod wayland_handler;
+mod wayland_subscription;
 
 use std::{
     borrow::Cow,
@@ -21,7 +21,6 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use config::{APP_ID, MAX_SHOWN, RecentAppsConfig, TOOLKIT_CONFIG_ID, ToolkitIconTheme};
 use cosmic::{
     Element, Task, app,
     cctk::{
@@ -39,59 +38,61 @@ use cosmic::{
     surface,
     widget::autosize::autosize,
 };
-use wayland_subscription::{
-    ToplevelRequest, ToplevelUpdate, WaylandRequest, WaylandUpdate, wayland_subscription,
-};
 
-use crate::localize::localize;
+use crate::{
+    config::{APP_ID, MAX_SHOWN, RecentAppsConfig, TOOLKIT_CONFIG_ID, ToolkitIconTheme},
+    localize::localize,
+    wayland_subscription::{WaylandRequest, WaylandUpdate, wayland_subscription},
+};
 
 static AUTOSIZE_MAIN_ID: LazyLock<WidgetId> = LazyLock::new(|| WidgetId::new("autosize-main"));
 
-/// Icon theme from the dark/light theme config, whichever mode is active
-/// (where newer COSMIC Settings builds store it).
+/// Size of the icon variant to load; the widget scales it to the panel size.
+const ICON_VARIANT_SIZE: u16 = 128;
+
+/// Starts the applet.
+///
+/// # Errors
+///
+/// Returns an error if the iced runtime fails to start or exits abnormally.
+pub fn run() -> iced::Result {
+    localize();
+    cosmic::applet::run::<RecentApps>(())
+}
+
+/// Icon theme from the active dark/light theme config, where newer COSMIC
+/// Settings builds store it.
 fn theme_config_icon_theme() -> Option<String> {
     let mode = ThemeMode::config().ok()?;
-    let is_dark = ThemeMode::is_dark(&mode).ok()?;
-    let config = if is_dark {
+    let config = if ThemeMode::is_dark(&mode).ok()? {
         CosmicTheme::dark_config()
     } else {
         CosmicTheme::light_config()
     }
     .ok()?;
-    config.get::<String>("icon_theme").ok()
+    config.get("icon_theme").ok()
 }
 
-/// Icon theme from the toolkit config (where released COSMIC Settings store it).
+/// Icon theme from the toolkit config, where released COSMIC Settings stores it.
 fn toolkit_config_icon_theme() -> Option<String> {
     let config = Config::new(TOOLKIT_CONFIG_ID, ToolkitIconTheme::VERSION).ok()?;
-    config.get::<String>("icon_theme").ok()
+    config.get("icon_theme").ok()
 }
 
-/// The icon theme chosen in COSMIC Settings > Desktop > Appearance > Icon theme.
-fn desktop_icon_theme() -> Option<(String, &'static str)> {
-    theme_config_icon_theme()
-        .map(|name| (name, "theme config"))
-        .or_else(|| toolkit_config_icon_theme().map(|name| (name, "toolkit config")))
-}
-
-/// Points the toolkit's icon lookups at the desktop's icon theme.
+/// Points the toolkit's icon lookups at the icon theme chosen in COSMIC Settings.
 fn follow_desktop_icon_theme() {
-    match desktop_icon_theme() {
-        Some((name, source)) => {
-            if cosmic::icon_theme::default() != name {
-                tracing::info!(icon_theme = %name, source, "using the desktop's icon theme");
-                cosmic::icon_theme::set_default(name);
-            }
-        }
-        None => {
-            tracing::warn!("could not read the icon theme from the COSMIC theme or toolkit config")
-        }
-    }
-}
+    let theme = theme_config_icon_theme()
+        .map(|name| (name, "theme config"))
+        .or_else(|| toolkit_config_icon_theme().map(|name| (name, "toolkit config")));
 
-pub fn run() -> cosmic::iced::Result {
-    localize();
-    cosmic::applet::run::<RecentApps>(())
+    let Some((name, source)) = theme else {
+        tracing::warn!("could not read the icon theme from the COSMIC theme or toolkit config");
+        return;
+    };
+    if cosmic::icon_theme::default() != name {
+        tracing::info!(icon_theme = %name, source, "using the desktop's icon theme");
+        cosmic::icon_theme::set_default(name);
+    }
 }
 
 /// One icon in the panel.
@@ -105,10 +106,10 @@ struct Item {
 #[derive(Default)]
 struct RecentApps {
     core: cosmic::app::Core,
-    locales: Vec<String>,
+    locales: Arc<[String]>,
     desktop_entries: Vec<fde::DesktopEntry>,
-    /// App ids we already failed to resolve to a desktop entry, so that a
-    /// window without one doesn't trigger a rescan on every title change.
+    /// App ids that failed to resolve to a desktop entry, so that a window
+    /// without one doesn't trigger a rescan on every title change.
     unresolvable: HashSet<String>,
     config: RecentAppsConfig,
     config_helper: Option<Config>,
@@ -116,9 +117,9 @@ struct RecentApps {
     items: Vec<Item>,
     /// Open windows and their app ids.
     toplevels: Vec<(ExtForeignToplevelHandleV1, String)>,
-    /// The window of each app that was focused most recently.
+    /// The most recently focused window of each app.
     last_focused: HashMap<String, ExtForeignToplevelHandleV1>,
-    tx: Option<calloop::channel::Sender<WaylandRequest>>,
+    wayland_tx: Option<calloop::channel::Sender<WaylandRequest>>,
     zbus: Option<zbus::Connection>,
 }
 
@@ -134,7 +135,7 @@ enum Message {
 impl RecentApps {
     fn update_desktop_entries(&mut self) {
         self.desktop_entries = fde::Iter::new(fde::default_paths())
-            .filter_map(|p| fde::DesktopEntry::from_path(p, Some(&self.locales)).ok())
+            .filter_map(|path| fde::DesktopEntry::from_path(path, Some(&self.locales)).ok())
             .collect();
         self.unresolvable.clear();
     }
@@ -147,31 +148,30 @@ impl RecentApps {
     fn rebuild_items(&mut self) {
         let mut items: Vec<Item> = Vec::with_capacity(MAX_SHOWN);
 
-        for app_id in &self.config.recent {
+        // The applet itself is skipped: it ends up in the list when run as a
+        // normal window during development.
+        let recent = self.config.recent.iter().filter(|id| *id != APP_ID);
+        for app_id in recent {
             if items.len() == MAX_SHOWN {
                 break;
-            }
-            // Never list ourselves (can be saved if the applet was run as a normal window).
-            if app_id == APP_ID {
-                continue;
             }
             let Some(entry) = self.find_entry(app_id) else {
                 continue;
             };
-            // Two window ids can map to one desktop entry.
-            if items.iter().any(|i| i.entry.appid == entry.appid) {
+            // Several window app ids can resolve to the same desktop entry.
+            if items.iter().any(|item| item.entry.appid == entry.appid) {
                 continue;
             }
 
             let icon_name = entry.icon().unwrap_or(&entry.appid);
             tracing::debug!(
-                app_id = %app_id,
+                app_id,
                 desktop_entry = %entry.appid,
                 icon = icon_name,
                 icon_theme = %cosmic::icon_theme::default(),
                 resolved = ?cosmic::widget::icon::from_name(icon_name)
                     .prefer_svg(true)
-                    .size(128)
+                    .size(ICON_VARIANT_SIZE)
                     .path(),
                 "recent app icon"
             );
@@ -180,9 +180,8 @@ impl RecentApps {
                 app_id: app_id.clone(),
                 name: entry
                     .full_name(&self.locales)
-                    .unwrap_or(Cow::Borrowed(&entry.appid))
-                    .into_owned(),
-                icon_source: fde::IconSource::from_unknown(entry.icon().unwrap_or(&entry.appid)),
+                    .map_or_else(|| entry.appid.clone(), Cow::into_owned),
+                icon_source: fde::IconSource::from_unknown(icon_name),
                 entry: Arc::new(entry.clone()),
             });
         }
@@ -192,22 +191,16 @@ impl RecentApps {
 
     /// Marks `app_id` as the most recently used app.
     fn record_use(&mut self, app_id: &str) {
-        if app_id == APP_ID {
-            return;
-        }
-        if self
-            .config
-            .recent
-            .first()
-            .is_some_and(|first| first == app_id)
+        if app_id == APP_ID
+            || self.config.is_most_recent(app_id)
             || self.unresolvable.contains(app_id)
         {
             return;
         }
 
-        // Only remember apps we can show an icon for and launch again.
+        // Only remember apps that can be shown with an icon and launched again.
         if self.find_entry(app_id).is_none() {
-            // Might be a freshly installed app.
+            // The app might have been installed since the last scan.
             self.update_desktop_entries();
             if self.find_entry(app_id).is_none() {
                 tracing::warn!(app_id, "no desktop entry found for window, not tracking it");
@@ -226,21 +219,17 @@ impl RecentApps {
     }
 
     /// The window to focus when the icon for `app_id` is clicked.
-    fn window_for(&self, app_id: &str) -> Option<ExtForeignToplevelHandleV1> {
-        let is_open = |handle: &ExtForeignToplevelHandleV1| {
-            self.toplevels.iter().any(|(open, _)| open == handle)
+    fn window_for(&self, app_id: &str) -> Option<&ExtForeignToplevelHandleV1> {
+        let is_open = |handle: &&ExtForeignToplevelHandleV1| {
+            self.toplevels.iter().any(|(open, _)| open == *handle)
         };
 
-        self.last_focused
-            .get(app_id)
-            .filter(|handle| is_open(*handle))
-            .cloned()
-            .or_else(|| {
-                self.toplevels
-                    .iter()
-                    .find(|(_, id)| id == app_id)
-                    .map(|(handle, _)| handle.clone())
-            })
+        self.last_focused.get(app_id).filter(is_open).or_else(|| {
+            self.toplevels
+                .iter()
+                .find(|(_, id)| id == app_id)
+                .map(|(handle, _)| handle)
+        })
     }
 
     fn launch(&self, entry: Arc<fde::DesktopEntry>) {
@@ -248,35 +237,85 @@ impl RecentApps {
             tracing::error!("no D-Bus session connection, cannot launch");
             return;
         };
-        let locales: Arc<[String]> = Arc::from(self.locales.clone());
+        let launcher = cosmic_launch::EntryLauncher::new(entry, Arc::clone(&self.locales));
 
         tokio::spawn(async move {
-            let launcher = cosmic_launch::EntryLauncher::new(entry, locales);
-            if let Err(why) = cosmic_launch::spawn(
+            let result = cosmic_launch::spawn(
                 &conn,
                 &launcher,
                 None,
                 &[],
                 None,
-                Vec::<(String, String)>::new(),
+                Vec::new(),
                 &[] as &[String],
             )
-            .await
-            {
+            .await;
+            if let Err(why) = result {
                 tracing::error!(?why, "failed to spawn application");
             }
         });
     }
 
+    fn handle_wayland(&mut self, update: WaylandUpdate) {
+        match update {
+            WaylandUpdate::Init(tx) => self.wayland_tx = Some(tx),
+            WaylandUpdate::Finished => {
+                tracing::error!("Wayland subscription ended");
+                self.wayland_tx = None;
+            }
+            WaylandUpdate::ToplevelChanged {
+                handle,
+                app_id,
+                activated,
+            } => self.toplevel_changed(handle, app_id, activated),
+            WaylandUpdate::ToplevelRemoved(handle) => {
+                self.toplevels.retain(|(open, _)| *open != handle);
+                self.last_focused.retain(|_, focused| *focused != handle);
+            }
+        }
+    }
+
+    fn toplevel_changed(
+        &mut self,
+        handle: ExtForeignToplevelHandleV1,
+        app_id: String,
+        activated: bool,
+    ) {
+        match self.toplevels.iter_mut().find(|(open, _)| *open == handle) {
+            Some((_, id)) => id.clone_from(&app_id),
+            None => self.toplevels.push((handle.clone(), app_id.clone())),
+        }
+
+        if activated && !app_id.is_empty() {
+            self.record_use(&app_id);
+            self.last_focused.insert(app_id, handle);
+        }
+    }
+
+    fn open(&self, app_id: &str) {
+        if let Some(handle) = self.window_for(app_id) {
+            let Some(tx) = &self.wayland_tx else {
+                tracing::warn!(
+                    app_id,
+                    "Wayland connection unavailable, cannot focus window"
+                );
+                return;
+            };
+            if tx.send(WaylandRequest::Activate(handle.clone())).is_err() {
+                tracing::warn!(app_id, "Wayland thread stopped, cannot focus window");
+            }
+        } else if let Some(item) = self.items.iter().find(|item| item.app_id == app_id) {
+            self.launch(Arc::clone(&item.entry));
+        }
+    }
+
     /// Drawn while there is nothing to show yet, so the applet is never an
     /// invisible 1x1 widget (which looks exactly like "the applet didn't load").
     fn placeholder(&self) -> Element<'_, Message> {
-        self.core
-            .applet
+        let applet = &self.core.applet;
+        applet
             .applet_tooltip::<Message>(
-                self.core
-                    .applet
-                    .icon_button("document-open-recent-symbolic"),
+                applet.icon_button("document-open-recent-symbolic"),
                 fl!("empty-tooltip"),
                 false,
                 Message::Surface,
@@ -296,16 +335,15 @@ impl RecentApps {
         };
 
         let icon = cosmic::widget::icon(item.icon_source.as_cosmic_icon())
-            // preferred icon size variant
-            .size(128)
+            .size(ICON_VARIANT_SIZE)
             .width(icon_size.into())
             .height(icon_size.into());
 
         let button = cosmic::widget::button::custom(
             cosmic::widget::layer_container(icon).center(Length::Fill),
         )
-        .width(Length::Fixed((icon_size + 2 * h_padding) as f32))
-        .height(Length::Fixed((icon_size + 2 * v_padding) as f32))
+        .width(Length::Fixed(f32::from(icon_size + 2 * h_padding)))
+        .height(Length::Fixed(f32::from(icon_size + 2 * v_padding)))
         .class(cosmic::theme::Button::AppletIcon)
         .on_press_down(Message::Open(item.app_id.clone()));
 
@@ -321,9 +359,7 @@ impl cosmic::Application for RecentApps {
     type Flags = ();
     const APP_ID: &'static str = APP_ID;
 
-    fn init(core: cosmic::app::Core, _flags: ()) -> (Self, app::Task<Message>) {
-        // Use the icon theme the desktop is set to, and keep following it when the
-        // theme (or light/dark mode) changes.
+    fn init(core: cosmic::app::Core, (): ()) -> (Self, app::Task<Message>) {
         follow_desktop_icon_theme();
 
         let config_helper = Config::new(APP_ID, RecentAppsConfig::VERSION).ok();
@@ -332,11 +368,13 @@ impl cosmic::Application for RecentApps {
             .and_then(|helper| RecentAppsConfig::get_entry(helper).ok())
             .unwrap_or_default();
 
-        let zbus = iced::futures::executor::block_on(zbus::Connection::session()).ok();
+        let zbus = iced::futures::executor::block_on(zbus::Connection::session())
+            .inspect_err(|why| tracing::error!(%why, "failed to connect to the D-Bus session bus"))
+            .ok();
 
         let mut app = Self {
             core,
-            locales: fde::get_languages_from_env(),
+            locales: fde::get_languages_from_env().into(),
             config,
             config_helper,
             zbus,
@@ -369,7 +407,7 @@ impl cosmic::Application for RecentApps {
     fn system_theme_update(
         &mut self,
         _keys: &[&'static str],
-        _new_theme: &cosmic::cosmic_theme::Theme,
+        _new_theme: &CosmicTheme,
     ) -> app::Task<Message> {
         follow_desktop_icon_theme();
         Task::none()
@@ -386,54 +424,18 @@ impl cosmic::Application for RecentApps {
 
     fn update(&mut self, message: Message) -> app::Task<Message> {
         match message {
-            Message::Wayland(update) => match update {
-                WaylandUpdate::Init(tx) => {
-                    self.tx = Some(tx);
-                }
-                WaylandUpdate::Finished => {
-                    tracing::error!("Wayland subscription ended");
-                    self.tx = None;
-                }
-                WaylandUpdate::Toplevel(ToplevelUpdate::Changed {
-                    handle,
-                    app_id,
-                    activated,
-                }) => {
-                    match self.toplevels.iter_mut().find(|(h, _)| *h == handle) {
-                        Some(slot) => slot.1 = app_id.clone(),
-                        None => self.toplevels.push((handle.clone(), app_id.clone())),
-                    }
-
-                    if activated && !app_id.is_empty() {
-                        self.last_focused.insert(app_id.clone(), handle);
-                        self.record_use(&app_id);
-                    }
-                }
-                WaylandUpdate::Toplevel(ToplevelUpdate::Removed(handle)) => {
-                    self.toplevels.retain(|(h, _)| *h != handle);
-                    self.last_focused.retain(|_, h| *h != handle);
-                }
-            },
+            Message::Wayland(update) => self.handle_wayland(update),
+            // Another panel's instance of this applet saved a new list.
             Message::ConfigUpdated(config) => {
-                // Another panel's instance of this applet saved a new list.
                 if self.config != config {
                     self.config = config;
                     self.rebuild_items();
                 }
             }
             Message::IconThemeChanged => follow_desktop_icon_theme(),
-            Message::Open(app_id) => {
-                if let Some(handle) = self.window_for(&app_id) {
-                    if let Some(tx) = self.tx.as_ref() {
-                        let _ =
-                            tx.send(WaylandRequest::Toplevel(ToplevelRequest::Activate(handle)));
-                    }
-                } else if let Some(item) = self.items.iter().find(|i| i.app_id == app_id) {
-                    self.launch(item.entry.clone());
-                }
-            }
-            Message::Surface(a) => {
-                return cosmic::task::message(cosmic::Action::Surface(a));
+            Message::Open(app_id) => self.open(&app_id),
+            Message::Surface(action) => {
+                return cosmic::task::message(cosmic::Action::Surface(action));
             }
         }
         Task::none()
@@ -445,11 +447,11 @@ impl cosmic::Application for RecentApps {
             self.core
                 .watch_config::<ToolkitIconTheme>(TOOLKIT_CONFIG_ID)
                 .map(|_| Message::IconThemeChanged),
-            self.core.watch_config(APP_ID).map(|u| {
-                for why in u.errors {
-                    tracing::error!(why = why.to_string(), "Error watching config");
+            self.core.watch_config(APP_ID).map(|update| {
+                for why in update.errors {
+                    tracing::error!(%why, "failed to watch config");
                 }
-                Message::ConfigUpdated(u.config)
+                Message::ConfigUpdated(update.config)
             }),
         ])
     }
@@ -459,6 +461,7 @@ impl cosmic::Application for RecentApps {
             self.placeholder()
         } else {
             let buttons = self.items.iter().map(|item| self.icon_button(item));
+            #[expect(clippy::cast_precision_loss, reason = "panel spacing is a few pixels")]
             let spacing = self.core.applet.spacing as f32;
 
             if self.core.applet.is_horizontal() {
